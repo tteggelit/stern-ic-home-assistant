@@ -58,6 +58,7 @@ MACHINE_SENSORS = (
     SternSensorDescription(
         key="tech_alerts",
         translation_key="tech_alerts",
+        entity_category=EntityCategory.DIAGNOSTIC,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda machine: machine.details.active_tech_alerts,
         attributes_fn=_tech_alert_attributes,

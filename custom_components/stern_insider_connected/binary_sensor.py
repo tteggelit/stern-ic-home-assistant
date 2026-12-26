@@ -40,6 +40,7 @@ BINARY_SENSORS = (
         key="out_of_service",
         translation_key="out_of_service",
         device_class=BinarySensorDeviceClass.PROBLEM,
+        entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda machine: machine.out_of_service,
     ),
 )

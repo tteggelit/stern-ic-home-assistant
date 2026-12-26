@@ -42,8 +42,10 @@ from custom_components.stern_insider_connected.models import (
 from homeassistant.components.lovelace import DOMAIN as LOVELACE_DOMAIN
 from homeassistant.components.lovelace.resources import ResourceStorageCollection
 from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_USER, ConfigEntryState
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import entity_registry as er
 from homeassistant.loader import async_get_integration
 
 API = "custom_components.stern_insider_connected.api.SternInsiderConnectedAPI"
@@ -296,6 +298,26 @@ async def test_machine_entities(
     second = hass.states.get("sensor.test_machine_high_score_1")
     assert second.attributes["avatar_url"] == "https://example.com/hs1.jpg"
     assert second.attributes["player_initials"] == "HS1"
+
+
+@pytest.mark.usefixtures("authenticate")
+async def test_diagnostic_entities(hass: HomeAssistant, entity_registry: er.EntityRegistry) -> None:
+    """Test only the machine health entities are diagnostic."""
+    entry = _entry(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+
+    diagnostic = {
+        entity.entity_id
+        for entity in er.async_entries_for_config_entry(entity_registry, entry.entry_id)
+        if entity.entity_category is EntityCategory.DIAGNOSTIC
+        and ".test_machine_" in entity.entity_id
+    }
+    assert diagnostic == {
+        "binary_sensor.test_machine_online",
+        "binary_sensor.test_machine_out_of_service",
+        "sensor.test_machine_active_tech_alerts",
+        "sensor.test_machine_code_version",
+    }
 
 
 @pytest.mark.usefixtures("authenticate")
