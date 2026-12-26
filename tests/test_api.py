@@ -6,7 +6,9 @@ import asyncio
 import base64
 import json
 from datetime import UTC, datetime
+from hashlib import sha256
 from unittest.mock import AsyncMock, MagicMock
+from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 import pytest
@@ -16,6 +18,8 @@ from custom_components.stern_insider_connected.api import (
     SternAuthenticationError,
     SternConnectionError,
     SternInsiderConnectedAPI,
+    SternInvalidAddressError,
+    SternSignIn,
 )
 from custom_components.stern_insider_connected.const import OIDC_CLIENT_ID, OIDC_TOKEN_URL
 
@@ -85,6 +89,53 @@ async def test_authenticate_stores_replacement_token(
     assert stored == ["refresh-1"]
     assert api.account_id == "account-1"
     assert api._is_token_valid()
+
+
+def test_sign_in_address() -> None:
+    """Test the code is only taken from an address for the same sign-in."""
+    sign_in = SternSignIn()
+    query = {key: value[0] for key, value in parse_qs(urlsplit(sign_in.url).query).items()}
+    digest = sha256(sign_in.verifier.encode()).digest()
+    assert query["code_challenge"] == base64.urlsafe_b64encode(digest).decode().rstrip("=")
+    assert sign_in.verifier not in sign_in.url
+
+    callback = query["redirect_uri"]
+    assert sign_in.get_code(f" {callback}?code=a%2Bb&state={query['state']}\n") == "a+b"
+    for address in (
+        "",
+        "http://[",
+        callback,
+        f"{callback}?code=abc",
+        f"{callback}?code=abc&state=other",
+        f"{callback}?error=access_denied&state={query['state']}",
+    ):
+        with pytest.raises(SternInvalidAddressError):
+            sign_in.get_code(address)
+
+
+async def test_authenticate_with_code(session: MagicMock) -> None:
+    """Test a code is exchanged for tokens."""
+    api = SternInsiderConnectedAPI(session=session)
+    session.post.return_value = _response(body=_tokens())
+
+    await api.authenticate_with_code("the-code", "the-verifier")
+
+    assert session.post.call_args.kwargs["data"] == {
+        "grant_type": "authorization_code",
+        "code": "the-code",
+        "redirect_uri": "https://insider.sternpinball.com/auth/callback",
+        "code_verifier": "the-verifier",
+        "client_id": OIDC_CLIENT_ID,
+    }
+    assert api.refresh_token == "refresh-1"
+    assert api.account_id == "account-1"
+
+
+async def test_authenticate_with_code_needs_refresh_token(session: MagicMock) -> None:
+    """Test a sign-in that could not be renewed is rejected."""
+    session.post.return_value = _response(body={"access_token": _jwt("account-1")})
+    with pytest.raises(SternConnectionError, match="refresh token"):
+        await SternInsiderConnectedAPI(session=session).authenticate_with_code("code", "verifier")
 
 
 async def test_replacement_kept_when_access_token_missing(

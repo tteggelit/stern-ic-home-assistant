@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from homeassistant.components.lovelace import DOMAIN as LOVELACE_DOMAIN
@@ -30,10 +31,12 @@ from custom_components.stern_insider_connected.api import (
     SternInsiderConnectedAPI,
 )
 from custom_components.stern_insider_connected.const import (
+    CONF_REDIRECT_ADDRESS,
     CONF_REFRESH_TOKEN,
     CONF_SCAN_INTERVAL,
     DOMAIN,
     EVENT_NEW_HIGH_SCORE,
+    OIDC_REDIRECT_URL,
 )
 from custom_components.stern_insider_connected.models import (
     HighScore,
@@ -74,12 +77,17 @@ def authenticate(
         if self._on_refresh_token:
             self._on_refresh_token(self._refresh_token)
 
+    async def _with_code(self: SternInsiderConnectedAPI, code: str, _verifier: str) -> None:
+        self._refresh_token = code
+        await self.authenticate()
+
     async def _get_machines(self: SternInsiderConnectedAPI) -> list[Machine]:
         await self.authenticate()
         return mock_machines
 
     with (
         patch(f"{API}.authenticate", autospec=True, side_effect=_authenticate) as mock,
+        patch(f"{API}.authenticate_with_code", autospec=True, side_effect=_with_code),
         patch(f"{API}.get_machines", autospec=True, side_effect=_get_machines),
         patch(f"{API}.get_high_scores", side_effect=lambda _: deepcopy(mock_high_scores)),
         patch(f"{API}.get_machine_details", return_value=DETAILS),
@@ -96,9 +104,14 @@ def _entry(hass: HomeAssistant, **kwargs: object) -> MockConfigEntry:
     return entry
 
 
-async def _submit(hass: HomeAssistant, flow_id: str, token: str = "new") -> dict:
-    """Submit a token to a flow."""
-    result = await hass.config_entries.flow.async_configure(flow_id, {CONF_REFRESH_TOKEN: token})
+async def _submit(hass: HomeAssistant, flow_id: str, address: str | None = None) -> dict:
+    """Submit the address reached from the link on the form."""
+    if address is None:
+        link = urlsplit(hass.config_entries.flow._progress[flow_id]._sign_in.url)
+        address = f"{OIDC_REDIRECT_URL}?code=new&state={parse_qs(link.query)['state'][0]}"
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {CONF_REDIRECT_ADDRESS: address}
+    )
     await hass.async_block_till_done()
     return result
 
@@ -108,7 +121,7 @@ async def test_user_flow(hass: HomeAssistant, authenticate: AsyncMock) -> None: 
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
     assert result["type"] is FlowResultType.FORM
 
-    result = await _submit(hass, result["flow_id"], ' "new"\n')
+    result = await _submit(hass, result["flow_id"])
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
     entry = result["result"]
@@ -144,6 +157,20 @@ async def test_user_flow_errors(
     assert str(error) in caplog.text
 
     authenticate.side_effect = working
+    result = await _submit(hass, result["flow_id"])
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+
+
+async def test_user_flow_wrong_address(hass: HomeAssistant, authenticate: AsyncMock) -> None:
+    """Test an unrelated address is refused, and the same link still works."""
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    link = result["description_placeholders"]["sign_in_url"]
+
+    result = await _submit(hass, result["flow_id"], "https://insider.sternpinball.com/insider")
+    assert result["errors"] == {"base": "invalid_address"}
+    assert result["description_placeholders"]["sign_in_url"] == link
+    authenticate.assert_not_called()
+
     result = await _submit(hass, result["flow_id"])
     assert result["type"] is FlowResultType.CREATE_ENTRY
 

@@ -17,37 +17,27 @@ from homeassistant.config_entries import (
 )
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
-from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
-from .api import SternAuthenticationError, SternConnectionError, SternInsiderConnectedAPI
+from .api import (
+    SternAuthenticationError,
+    SternConnectionError,
+    SternInsiderConnectedAPI,
+    SternInvalidAddressError,
+    SternSignIn,
+)
 from .const import (
+    CONF_REDIRECT_ADDRESS,
     CONF_REFRESH_TOKEN,
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
-    SITE_URL,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
-TOKEN_SCHEMA = vol.Schema(
-    {
-        vol.Required(CONF_REFRESH_TOKEN): TextSelector(
-            TextSelectorConfig(type=TextSelectorType.PASSWORD)
-        ),
-    }
-)
-
-# Passed as placeholders because translations may not contain URLs or code.
-TOKEN_PLACEHOLDERS = {
-    "login_url": SITE_URL,
-    "snippet": (
-        "copy(JSON.parse(localStorage.getItem(Object.keys(localStorage)"
-        ".find(k => k.startsWith('user:')))).refresh_token)"
-    ),
-}
+SIGN_IN_SCHEMA = vol.Schema({vol.Required(CONF_REDIRECT_ADDRESS): str})
 
 
 class SternInsiderConnectedConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -55,16 +45,23 @@ class SternInsiderConnectedConfigFlow(ConfigFlow, domain=DOMAIN):
 
     VERSION = 2
 
+    def __init__(self) -> None:
+        """Initialise the config flow."""
+        self._sign_in = SternSignIn()
+
     async def _async_sign_in(
         self, user_input: dict[str, Any], errors: dict[str, str]
     ) -> SternInsiderConnectedAPI | None:
-        """Use the pasted token, returning the client or filling in errors."""
+        """Use the pasted address, returning the client or filling in errors."""
         api = SternInsiderConnectedAPI(
-            refresh_token=user_input[CONF_REFRESH_TOKEN].strip().strip("\"'"),
             session=async_create_clientsession(self.hass, cookie_jar=aiohttp.DummyCookieJar()),
         )
         try:
-            await api.authenticate()
+            code = self._sign_in.get_code(user_input[CONF_REDIRECT_ADDRESS])
+            await api.authenticate_with_code(code, self._sign_in.verifier)
+        except SternInvalidAddressError as err:
+            _LOGGER.warning("Stern sign-in failed: %s", err)
+            errors["base"] = "invalid_address"
         except SternAuthenticationError as err:
             _LOGGER.warning("Stern sign-in failed: %s", err)
             errors["base"] = "invalid_auth"
@@ -86,7 +83,6 @@ class SternInsiderConnectedConfigFlow(ConfigFlow, domain=DOMAIN):
             if api.account_id:
                 await self.async_set_unique_id(api.account_id)
                 self._abort_if_unique_id_configured()
-            # Store the replacement token: the pasted one has now been used.
             return self.async_create_entry(
                 title="Stern Insider Connected",
                 data={CONF_REFRESH_TOKEN: api.refresh_token},
@@ -94,9 +90,9 @@ class SternInsiderConnectedConfigFlow(ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="user",
-            data_schema=TOKEN_SCHEMA,
+            data_schema=SIGN_IN_SCHEMA,
             errors=errors,
-            description_placeholders=TOKEN_PLACEHOLDERS,
+            description_placeholders={"sign_in_url": self._sign_in.url},
         )
 
     async def async_step_reauth(self, _entry_data: Mapping[str, Any]) -> ConfigFlowResult:
@@ -125,9 +121,9 @@ class SternInsiderConnectedConfigFlow(ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="reauth_confirm",
-            data_schema=TOKEN_SCHEMA,
+            data_schema=SIGN_IN_SCHEMA,
             errors=errors,
-            description_placeholders=TOKEN_PLACEHOLDERS,
+            description_placeholders={"sign_in_url": self._sign_in.url},
         )
 
     @staticmethod

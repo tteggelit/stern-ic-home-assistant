@@ -18,7 +18,13 @@ The Stern Insider Connected platform consists of several API endpoints:
 
 Stern uses OpenID Connect, hosted at `auth.sternpinball.com`. The earlier `POST /login` server action, which took a username and password, was removed by December 2026.
 
-The website uses the authorization code flow and keeps its tokens in local storage under a key starting with `user:`. Password sign-in is not among the grant types Stern advertises, so this integration starts from a refresh token copied from a signed-in browser.
+The website uses the authorization code flow and keeps its tokens in local storage under a key starting with `user:`. Password sign-in is not among the grant types Stern advertises.
+
+Stern only accepts its own site as a redirect address, so this integration cannot receive the result directly. Instead:
+
+1. It creates a sign-in link using PKCE, with `https://insider.sternpinball.com/auth/callback` as the redirect address.
+2. The user signs in. Stern's callback page does not recognise the `state` value, so it keeps loading without using the code.
+3. The user pastes that page's address into Home Assistant, which exchanges the `code` for tokens at the token endpoint with `grant_type=authorization_code`.
 
 **Discovery:** `GET https://auth.sternpinball.com/P3HEU9eRz5zrjI8c28n88adIDzyI/.well-known/openid-configuration`
 

@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import json
 import logging
+import secrets
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import aiohttp
 
@@ -20,7 +23,10 @@ from .const import (
     API_MACHINES_URL,
     API_TEAMS_URL,
     DEFAULT_TOKEN_LIFETIME,
+    OIDC_AUTHORIZE_URL,
     OIDC_CLIENT_ID,
+    OIDC_LOGIN_FLOW,
+    OIDC_REDIRECT_URL,
     OIDC_TOKEN_URL,
     SITE_URL,
     TOKEN_EXPIRY_BUFFER,
@@ -43,6 +49,47 @@ class SternAuthenticationError(SternAPIError):
 
 class SternConnectionError(SternAPIError):
     """Connection to API failed."""
+
+
+class SternInvalidAddressError(SternAPIError):
+    """The pasted address does not come from the expected sign-in."""
+
+
+class SternSignIn:
+    """A sign-in on Stern's website, completed by pasting back an address."""
+
+    def __init__(self) -> None:
+        """Create the secrets that tie the pasted address to this sign-in."""
+        self._state = secrets.token_urlsafe(32)
+        self.verifier = secrets.token_urlsafe(64)
+
+    @property
+    def url(self) -> str:
+        """Return the address of Stern's sign-in page."""
+        digest = hashlib.sha256(self.verifier.encode()).digest()
+        query = {
+            "client_id": OIDC_CLIENT_ID,
+            "redirect_uri": OIDC_REDIRECT_URL,
+            "response_type": "code",
+            "scope": "openid",
+            "state": self._state,
+            "code_challenge": base64.urlsafe_b64encode(digest).decode().rstrip("="),
+            "code_challenge_method": "S256",
+            "flow": OIDC_LOGIN_FLOW,
+        }
+        return f"{OIDC_AUTHORIZE_URL}?{urlencode(query)}"
+
+    def get_code(self, address: str) -> str:
+        """Return the one-time code from the address Stern redirected to."""
+        try:
+            query = parse_qs(urlsplit(address.strip()).query)
+        except ValueError as err:
+            raise SternInvalidAddressError("The address is not valid") from err
+        if "code" not in query:
+            raise SternInvalidAddressError("The address has no sign-in code")
+        if query.get("state") != [self._state]:
+            raise SternInvalidAddressError("The address is from a different sign-in")
+        return query["code"][0]
 
 
 def _parse_datetime(value: Any) -> datetime | None:
@@ -77,7 +124,7 @@ class SternInsiderConnectedAPI:
 
     def __init__(
         self,
-        refresh_token: str,
+        refresh_token: str = "",
         session: aiohttp.ClientSession | None = None,
         on_refresh_token: Callable[[str], None] | None = None,
     ) -> None:
@@ -128,16 +175,31 @@ class SternInsiderConnectedAPI:
         if not self._refresh_token:
             raise SternAuthenticationError("No Stern refresh token is stored")
 
+        await self._async_get_tokens(
+            {"grant_type": "refresh_token", "refresh_token": self._refresh_token}
+        )
+
+    async def authenticate_with_code(self, code: str, verifier: str) -> None:
+        """Exchange the one-time code from a sign-in for tokens."""
+        await self._async_get_tokens(
+            {
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": OIDC_REDIRECT_URL,
+                "code_verifier": verifier,
+            }
+        )
+        if not self._refresh_token:
+            raise SternConnectionError("Stern sign-in did not return a refresh token")
+
+    async def _async_get_tokens(self, grant: dict[str, str]) -> None:
+        """Request tokens from Stern and store them."""
         session = await self._ensure_session()
         try:
             async with session.post(
                 OIDC_TOKEN_URL,
                 headers={"Accept": "application/json", "User-Agent": _USER_AGENT},
-                data={
-                    "grant_type": "refresh_token",
-                    "refresh_token": self._refresh_token,
-                    "client_id": OIDC_CLIENT_ID,
-                },
+                data={**grant, "client_id": OIDC_CLIENT_ID},
                 allow_redirects=False,
                 timeout=_REQUEST_TIMEOUT,
             ) as response:
@@ -158,7 +220,7 @@ class SternInsiderConnectedAPI:
         if status != 200:
             error = result.get("error")
             if error == "invalid_grant":
-                raise SternAuthenticationError("Stern rejected the refresh token")
+                raise SternAuthenticationError(f"Stern rejected the {grant['grant_type']}")
             raise SternConnectionError(f"Stern sign-in failed - status {status}, error {error}")
 
         # Store the replacement first: the previous token no longer works.
@@ -175,7 +237,7 @@ class SternInsiderConnectedAPI:
         self._access_token = access_token
         self._token_expiry = time.time() + (result.get("expires_in") or DEFAULT_TOKEN_LIFETIME)
         self._account_id = _jwt_subject(access_token) or _jwt_subject(result.get("id_token") or "")
-        _LOGGER.debug("Refreshed Stern access token")
+        _LOGGER.debug("Received a Stern access token")
 
     async def _ensure_authenticated(self) -> None:
         """Ensure we have a valid authentication token."""

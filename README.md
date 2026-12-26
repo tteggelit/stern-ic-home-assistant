@@ -27,7 +27,7 @@ A Home Assistant custom integration for displaying Stern Insider Connected pinba
 1. Go to **Settings** → **Devices & Services**
 2. Click **Add Integration**
 3. Search for "Stern Insider Connected"
-4. Follow the instructions on the form to sign in to Stern in a private browser window, copy a refresh token and paste it in. Stern no longer supports signing in to other apps with a username and password
+4. Use the link on the form to sign in on Stern's website, then paste the address of the page you land on back into the form. Stern shows a page that keeps loading at this point, which is expected
 5. Your pinball machines will appear as devices with high score sensors
 
 ### Options
