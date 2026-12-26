@@ -127,7 +127,15 @@ Retrieves detailed information about a specific machine.
 |-----------|------|-------------|
 | `machine_id` | number | The machine ID from the machines list |
 
-**Response:** Detailed machine object (structure extends the basic machine object from the list endpoint)
+**Response:** Detailed machine object. The integration uses:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `code_version` | string | Installed game code version |
+| `total_active_tech_alerts` | number | Number of active tech alerts |
+| `last_seven_day_tech_alerts` | array | Alerts with `name`, `message`, `date_of_event` and `date_received` |
+
+> **Privacy:** The response also contains the street address, coordinates, IP and MAC addresses and serial number. Do not log it or expose it as attributes.
 
 ---
 
@@ -147,20 +155,16 @@ Retrieves the leaderboard/high scores for a specific machine.
 {
   "high_score": [
     {
-      "id": "abc123",
       "score": "1000000000",
       "user": {
         "username": "player1",
-        "name": "John Doe",
         "initials": "JD"
       }
     },
     {
-      "id": "def456",
       "score": "500000000",
       "user": {
         "username": "player2",
-        "name": "Jane Smith",
         "initials": "JS"
       }
     }
@@ -172,14 +176,14 @@ Retrieves the leaderboard/high scores for a specific machine.
 | Field | Type | Description |
 |-------|------|-------------|
 | `high_score` | array | Array of score entries, ordered by rank |
-| `high_score[].id` | string | Unique score identifier |
 | `high_score[].score` | string | Score value as a numeric string |
 | `high_score[].user.username` | string | Player's username |
-| `high_score[].user.name` | string | Player's display name |
 | `high_score[].user.initials` | string | Player's initials (typically 2-3 characters) |
 
 **Notes:**
 - Scores are returned as strings to handle large numbers
+- Scores have no ID or date, and `user.id` and `user.avatar_url` can be empty
+- Only the five main high scores are returned, not mode champions
 - The array is typically ordered by score descending (highest first)
 
 ---
@@ -195,7 +199,7 @@ Retrieves team/player information including avatars for a specific location.
 **Query Parameters:**
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `location_id` | number | The location ID from a machine's address |
+| `location_id` | number | The location ID from a machine's address. Required: omitting it gives status 403 |
 
 **Response:**
 ```json
@@ -265,7 +269,7 @@ Consider caching:
 To detect new high scores:
 1. Store previous scores with unique identifiers
 2. Compare current scores against stored scores
-3. Generate score ID using: `score.id` or fallback to `"{username}-{score}"`
+3. Generate a score ID using `"{username}-{score}"`, or the initials if there is no username
 4. New entries not in previous set are new scores
 
 ### Location Header

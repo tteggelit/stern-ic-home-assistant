@@ -40,7 +40,7 @@ class SternInsiderConnectedCoordinator(DataUpdateCoordinator[dict[str, Machine]]
         """Initialise the coordinator."""
         self.entry = entry
         self._api: SternInsiderConnectedAPI | None = None
-        self._previous_scores: dict[str, dict[int, str]] = {}  # machine_id -> {rank: score_id}
+        self._previous_scores: dict[str, set[str]] = {}  # machine_id -> score IDs
 
         # Get scan interval from options or use default
         scan_interval = entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
@@ -80,9 +80,12 @@ class SternInsiderConnectedCoordinator(DataUpdateCoordinator[dict[str, Machine]]
 
             # Fetch high scores for each machine
             result: dict[str, Machine] = {}
+            avatars: dict[int, dict[str, str]] = {}  # location_id -> avatars
             for machine in machines:
+                await self._async_add_details(machine)
                 try:
                     high_scores = await self.api.get_high_scores(machine.machine_id)
+                    await self._async_add_avatars(machine, high_scores, avatars)
                     machine.high_scores = high_scores
                     result[machine.machine_id] = machine
 
@@ -107,20 +110,44 @@ class SternInsiderConnectedCoordinator(DataUpdateCoordinator[dict[str, Machine]]
         except SternAPIError as err:
             raise UpdateFailed(f"Error fetching data: {err}") from err
 
+    async def _async_add_details(self, machine: Machine) -> None:
+        """Add extra details to a machine, leaving them unknown on failure."""
+        try:
+            machine.details = await self.api.get_machine_details(machine.machine_id)
+        except SternAPIError as err:
+            _LOGGER.debug("Failed to fetch details for %s: %s", machine.name, err)
+
+    async def _async_add_avatars(
+        self,
+        machine: Machine,
+        high_scores: list[HighScore],
+        avatars: dict[int, dict[str, str]],
+    ) -> None:
+        """Fill in missing avatars from the players at the machine's location."""
+        location_id = machine.location_id
+        if location_id is None:
+            return
+        if location_id not in avatars:
+            avatars[location_id] = {}
+            try:
+                avatars[location_id] = await self.api.get_avatars(location_id)
+            except SternAPIError as err:
+                _LOGGER.debug("Failed to fetch avatars for %s: %s", machine.name, err)
+        for score in high_scores:
+            score.avatar_url = score.avatar_url or avatars[location_id].get(score.player_username)
+
     def _check_new_scores(self, machine: Machine, high_scores: list[HighScore]) -> None:
         """Check for new high scores and fire events."""
         machine_id = machine.machine_id
-        previous = self._previous_scores.get(machine_id, {})
-        current: dict[int, str] = {}
+        previous = self._previous_scores.get(machine_id)
+
+        # An empty list may be a glitch, so keep comparing with the last scores.
+        if not high_scores and previous:
+            return
 
         for score in high_scores:
-            current[score.rank] = score.score_id
-
-            # Check if this is a new score
-            previous_score_id = previous.get(score.rank)
-            is_new_entry = previous_score_id is not None and previous_score_id != score.score_id
-
-            if is_new_entry:
+            # There is nothing to compare with on the first update
+            if previous is not None and score.score_id not in previous:
                 _LOGGER.info(
                     "New high score detected: %s scored %d on %s (rank %d)",
                     score.player_name,
@@ -131,7 +158,7 @@ class SternInsiderConnectedCoordinator(DataUpdateCoordinator[dict[str, Machine]]
                 self._fire_new_score_event(machine, score, is_new_entry=True)
 
         # Update stored scores for next comparison
-        self._previous_scores[machine_id] = current
+        self._previous_scores[machine_id] = {score.score_id for score in high_scores}
 
     def _fire_new_score_event(
         self, machine: Machine, score: HighScore, is_new_entry: bool

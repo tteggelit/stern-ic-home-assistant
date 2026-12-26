@@ -18,7 +18,7 @@ from .coordinator import SternInsiderConnectedCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.SENSOR]
+PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR]
 
 CARD_URL = f"/{DOMAIN}/stern-leaderboard-card.js"
 

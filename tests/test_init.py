@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Generator
+from copy import deepcopy
+from dataclasses import replace
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_USER, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_capture_events,
+)
 
 from custom_components.stern_insider_connected.api import (
     SternAuthenticationError,
@@ -20,10 +26,24 @@ from custom_components.stern_insider_connected.const import (
     CONF_REFRESH_TOKEN,
     CONF_SCAN_INTERVAL,
     DOMAIN,
+    EVENT_NEW_HIGH_SCORE,
 )
-from custom_components.stern_insider_connected.models import HighScore, Machine
+from custom_components.stern_insider_connected.models import (
+    HighScore,
+    Machine,
+    MachineDetails,
+    TechAlert,
+)
 
 API = "custom_components.stern_insider_connected.api.SternInsiderConnectedAPI"
+DETAILS = MachineDetails(
+    code_version="1.2.3",
+    active_tech_alerts=2,
+    recent_tech_alerts=[
+        TechAlert(name=f"Alert {day}", message="Check", date=f"2026-12-{day}")
+        for day in range(20, 27)
+    ],
+)
 
 
 @pytest.fixture(autouse=True)
@@ -54,7 +74,9 @@ def authenticate(
     with (
         patch(f"{API}.authenticate", autospec=True, side_effect=_authenticate) as mock,
         patch(f"{API}.get_machines", autospec=True, side_effect=_get_machines),
-        patch(f"{API}.get_high_scores", return_value=mock_high_scores),
+        patch(f"{API}.get_high_scores", side_effect=lambda _: deepcopy(mock_high_scores)),
+        patch(f"{API}.get_machine_details", return_value=DETAILS),
+        patch(f"{API}.get_avatars", return_value={"hs1_player": "https://example.com/hs1.jpg"}),
     ):
         yield mock
 
@@ -87,7 +109,8 @@ async def test_user_flow(hass: HomeAssistant, authenticate: AsyncMock) -> None: 
     assert entry.state is ConfigEntryState.LOADED
     # Once for the flow, once for the first poll.
     assert entry.data == {CONF_REFRESH_TOKEN: "new++"}
-    assert len(hass.states.async_all("sensor")) == 10
+    assert len(hass.states.async_all("sensor")) == 16
+    assert len(hass.states.async_all("binary_sensor")) == 4
 
 
 @pytest.mark.parametrize(
@@ -200,3 +223,88 @@ async def test_options_flow_reloads(
     after = hass.data[DOMAIN][entry.entry_id]
     assert after is not before
     assert after.update_interval.total_seconds() == 3600
+
+
+async def test_machine_entities(
+    hass: HomeAssistant,
+    authenticate: AsyncMock,  # noqa: ARG001
+    mock_machines: list[Machine],
+) -> None:
+    """Test the machine status entities and avatar lookup."""
+    mock_machines[0].online = True
+    mock_machines[0].out_of_service = False
+    mock_machines[0].location_id = 9
+    mock_machines[0].last_played = datetime(2026, 12, 26, 15, tzinfo=UTC)
+    entry = _entry(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+
+    def state(entity_id: str) -> str:
+        return hass.states.get(entity_id).state
+
+    assert state("binary_sensor.test_machine_online") == "on"
+    assert state("binary_sensor.test_machine_out_of_service") == "off"
+    assert state("binary_sensor.another_machine_online") == "unknown"
+    assert state("sensor.test_machine_last_played") == "2026-12-26T15:00:00+00:00"
+    assert state("sensor.test_machine_code_version") == "1.2.3"
+    alerts = hass.states.get("sensor.test_machine_active_tech_alerts")
+    assert alerts.state == "2"
+    assert alerts.attributes["alerts_last_7_days"] == 7
+    assert [alert["name"] for alert in alerts.attributes["recent_alerts"]] == [
+        f"Alert {day}" for day in range(26, 21, -1)
+    ]
+    second = hass.states.get("sensor.test_machine_high_score_1")
+    assert second.attributes["avatar_url"] == "https://example.com/hs1.jpg"
+    assert second.attributes["player_initials"] == "HS1"
+
+
+async def test_optional_data_failure(
+    hass: HomeAssistant,
+    authenticate: AsyncMock,  # noqa: ARG001
+    mock_machines: list[Machine],
+) -> None:
+    """Test scores still work, without a sign-in prompt, if extras fail."""
+    mock_machines[0].location_id = 9
+    entry = _entry(hass)
+    with (
+        patch(f"{API}.get_machine_details", side_effect=SternAuthenticationError("403")),
+        patch(f"{API}.get_avatars", side_effect=SternConnectionError("503")),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+
+    assert hass.states.get("sensor.test_machine_grand_champion").state == "1500000000"
+    assert hass.states.get("sensor.test_machine_code_version").state == "unknown"
+    assert not hass.config_entries.flow.async_progress()
+
+
+async def test_new_high_score_event(
+    hass: HomeAssistant,
+    authenticate: AsyncMock,  # noqa: ARG001
+    mock_machines: list[Machine],
+    mock_high_scores: list[HighScore],
+) -> None:
+    """Test only genuinely new scores fire an event."""
+    del mock_machines[1]
+    original = deepcopy(mock_high_scores)
+    events = async_capture_events(hass, EVENT_NEW_HIGH_SCORE)
+    entry = _entry(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert events == []
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+
+    async def poll(scores: list[HighScore]) -> list[tuple[int, int]]:
+        events.clear()
+        mock_high_scores[:] = [replace(s, rank=i) for i, s in enumerate(scores, 1)]
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+        return [(event.data["rank"], event.data["score"]) for event in events]
+
+    assert await poll(original) == []
+
+    # A new Grand Champion pushes the others down, which must stay silent.
+    champion = replace(original[0], score_id="new", score=2_000_000_000)
+    assert await poll([champion, *original[:4]]) == [(1, 2_000_000_000)]
+
+    # A temporarily empty list must not make every score look new.
+    assert await poll([]) == []
+    assert await poll([champion, *original[:4]]) == []

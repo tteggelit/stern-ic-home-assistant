@@ -9,12 +9,14 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import aiohttp
 
 from .const import (
     API_HIGH_SCORES_URL,
+    API_MACHINE_DETAILS_URL,
     API_MACHINES_URL,
     API_TEAMS_URL,
     DEFAULT_TOKEN_LIFETIME,
@@ -23,7 +25,7 @@ from .const import (
     SITE_URL,
     TOKEN_EXPIRY_BUFFER,
 )
-from .models import HighScore, Machine, Team, TeamMember
+from .models import HighScore, Machine, MachineDetails, TechAlert
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -41,6 +43,18 @@ class SternAuthenticationError(SternAPIError):
 
 class SternConnectionError(SternAPIError):
     """Connection to API failed."""
+
+
+def _parse_datetime(value: Any) -> datetime | None:
+    """Parse a timestamp from Stern, assuming UTC if it has no offset."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        _LOGGER.debug("Unrecognised Stern timestamp format")
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def _jwt_subject(token: str) -> str | None:
@@ -213,7 +227,7 @@ class SternInsiderConnectedAPI:
                 response.raise_for_status()
                 return await response.json()
 
-        except aiohttp.ClientError as err:
+        except (aiohttp.ClientError, TimeoutError) as err:
             raise SternConnectionError(f"API request failed: {err}") from err
 
     async def get_machines(self) -> list[Machine]:
@@ -243,6 +257,10 @@ class SternInsiderConnectedAPI:
                 background_image_url=title.get("primary_background"),
                 gradient_start=title.get("gradient_start"),
                 gradient_stop=title.get("gradient_stop"),
+                location_id=(item.get("address") or {}).get("location_id"),
+                online=item.get("online"),
+                out_of_service=item.get("out_of_service"),
+                last_played=_parse_datetime(item.get("last_played")),
             )
             machines.append(machine)
 
@@ -259,46 +277,53 @@ class SternInsiderConnectedAPI:
 
         for idx, item in enumerate(scores_list):
             # Get user info
-            user: dict[str, Any] = item.get("user", {})
+            user: dict[str, Any] = item.get("user") or {}
             # Score is a string in the API response
             score_value = item.get("score", "0")
             if isinstance(score_value, str):
                 score_value = int(score_value) if score_value.isdigit() else 0
 
+            username = user.get("username") or ""
+            initials = user.get("initials") or "???"
+
             score = HighScore(
-                score_id=str(idx + 1),
+                # Stern sends no score ID, so identify it by player and score
+                score_id=f"{username or initials}-{score_value}",
                 rank=idx + 1,
                 score=score_value,
-                player_name=user.get("username", "Unknown"),
-                player_username=user.get("username", ""),
-                player_initials=user.get("initials", "???"),
+                player_name=username or "Unknown",
+                player_username=username,
+                player_initials=initials,
                 avatar_url=user.get("avatar_url") or None,
             )
             high_scores.append(score)
 
         return high_scores[:5]
 
-    async def get_teams(self) -> list[Team]:
-        """Get all teams for the authenticated user."""
-        data = await self._request("GET", API_TEAMS_URL)
+    async def get_machine_details(self, machine_id: str) -> MachineDetails:
+        """Get the code version and tech alerts for a specific machine."""
+        data = await self._request("GET", f"{API_MACHINE_DETAILS_URL}/{machine_id}")
 
-        teams = []
-        for item in data.get("teams", data if isinstance(data, list) else []):
-            members = []
-            for member_data in item.get("members", []):
-                member = TeamMember(
-                    user_id=str(member_data.get("id", member_data.get("userId", ""))),
-                    username=member_data.get("username", ""),
-                    display_name=member_data.get("displayName", member_data.get("name", "")),
-                    avatar_url=member_data.get("avatarUrl", member_data.get("avatar_url")),
+        # The response also holds addresses, coordinates and network details.
+        # Only pick out what is needed, so that they never reach Home Assistant.
+        return MachineDetails(
+            code_version=data.get("code_version") or None,
+            active_tech_alerts=data.get("total_active_tech_alerts"),
+            recent_tech_alerts=[
+                TechAlert(
+                    name=alert.get("name") or "",
+                    message=alert.get("message") or "",
+                    date=alert.get("date_of_event"),
                 )
-                members.append(member)
+                for alert in data.get("last_seven_day_tech_alerts") or []
+            ],
+        )
 
-            team = Team(
-                team_id=str(item.get("id", item.get("teamId", ""))),
-                name=item.get("name", "Unknown Team"),
-                members=members,
-            )
-            teams.append(team)
-
-        return teams
+    async def get_avatars(self, location_id: int) -> dict[str, str]:
+        """Get avatar URLs, keyed by username, for the players at a location."""
+        data = await self._request("GET", f"{API_TEAMS_URL}?location_id={location_id}")
+        return {
+            member["username"]: member["avatar_url"]
+            for member in data.get("team") or []
+            if member.get("username") and member.get("avatar_url")
+        }
