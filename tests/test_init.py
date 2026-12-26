@@ -6,17 +6,24 @@ from collections.abc import Generator
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from homeassistant.components.lovelace import DOMAIN as LOVELACE_DOMAIN
+from homeassistant.components.lovelace.resources import ResourceStorageCollection
 from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_USER, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.loader import async_get_integration
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_capture_events,
 )
 
+from custom_components.stern_insider_connected import _async_register_lovelace_resource
 from custom_components.stern_insider_connected.api import (
     SternAuthenticationError,
     SternConnectionError,
@@ -308,3 +315,39 @@ async def test_new_high_score_event(
     # A temporarily empty list must not make every score look new.
     assert await poll([]) == []
     assert await poll([champion, *original[:4]]) == []
+
+
+CARD = "/stern_insider_connected/stern-leaderboard-card.js"
+OTHER = {"id": "other", "type": "module", "url": "/local/other-card.js"}
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [
+        [],
+        [f"{CARD}?v=0.0.13"],
+        [CARD, f"{CARD}?v=0.0.14", f"{CARD}?v=0.0.14", f"{CARD}?v=0.0.15"],
+    ],
+    ids=["new", "outdated", "duplicates"],
+)
+async def test_card_registered_once(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    saved: list[str],
+) -> None:
+    """Test the card has one current resource and others are left alone."""
+    items = [{"id": str(n), "type": "module", "url": url} for n, url in enumerate(saved)]
+    hass_storage["lovelace_resources"] = {
+        "version": 1,
+        "key": "lovelace_resources",
+        "data": {"items": [OTHER, *items]},
+    }
+    # As at startup: the saved resources have not been loaded yet.
+    resources = ResourceStorageCollection(hass, AsyncMock())
+    hass.data[LOVELACE_DOMAIN] = SimpleNamespace(resources=resources)
+    integration = await async_get_integration(hass, DOMAIN)
+    with patch.object(Path, "open", side_effect=AssertionError("blocking file access")):
+        await _async_register_lovelace_resource(hass)
+
+    urls = [resource["url"] for resource in resources.async_items()]
+    assert urls == [OTHER["url"], f"{CARD}?v={integration.version}"]
