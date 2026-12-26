@@ -56,6 +56,19 @@ async def _async_register_lovelace_resource(hass: HomeAssistant) -> None:
     _LOGGER.info("Registered Stern Leaderboard card as Lovelace resource: %s", resource_url)
 
 
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Migrate old config entries."""
+    if entry.version > 2:
+        return False
+
+    if entry.version == 1:
+        # Stern no longer accepts a username and password. Remove them; setup
+        # then asks the user to sign in again, which also sets the account ID.
+        hass.config_entries.async_update_entry(entry, data={}, unique_id=None, version=2)
+
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Stern Insider Connected from a config entry."""
     # Register frontend card static path (once)
@@ -89,9 +102,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Set up platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    # Register options update listener
-    entry.async_on_unload(entry.add_update_listener(async_options_updated))
-
     return True
 
 
@@ -100,9 +110,3 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         hass.data[DOMAIN].pop(entry.entry_id)
     return unload_ok
-
-
-async def async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Handle options update."""
-    # Reload the integration to apply new options
-    await hass.config_entries.async_reload(entry.entry_id)

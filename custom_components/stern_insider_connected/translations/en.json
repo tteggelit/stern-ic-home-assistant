@@ -3,28 +3,28 @@
     "step": {
       "user": {
         "title": "Stern Insider Connected",
-        "description": "Enter your Stern Insider Connected credentials.",
+        "description": "1. Open a private browser window and sign in at {login_url}\n2. Open the browser developer console on that page and run:\n\n```\n{snippet}\n```\n\n3. Close the private window without signing out.\n4. Paste the copied token below.\n\nTreat the token like a password. It works only once, so copy a new one if you need to start again.",
         "data": {
-          "username": "Username",
-          "password": "Password"
+          "refresh_token": "Refresh token"
         }
       },
       "reauth_confirm": {
-        "title": "Re-authenticate",
-        "description": "Please enter the new password for {username}.",
+        "title": "Sign in to Stern again",
+        "description": "Stern needs you to sign in again.\n\n1. Open a private browser window and sign in at {login_url}\n2. Open the browser developer console on that page and run:\n\n```\n{snippet}\n```\n\n3. Close the private window without signing out.\n4. Paste the copied token below.\n\nTreat the token like a password. It works only once, so copy a new one if you need to start again.",
         "data": {
-          "password": "Password"
+          "refresh_token": "Refresh token"
         }
       }
     },
     "error": {
-      "invalid_auth": "Invalid username or password",
+      "invalid_auth": "Stern rejected the token. It may have expired or already been used; copy a new one and try again.",
       "cannot_connect": "Failed to connect to Stern Insider Connected",
       "unknown": "An unexpected error occurred"
     },
     "abort": {
       "already_configured": "This account is already configured",
-      "reauth_successful": "Re-authentication was successful"
+      "reauth_successful": "Re-authentication was successful",
+      "wrong_account": "That token belongs to a different Stern account"
     }
   },
   "options": {

@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
 import logging
+from datetime import timedelta
 from typing import Any
 
+import aiohttp
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
@@ -20,6 +20,7 @@ from .api import (
     SternInsiderConnectedAPI,
 )
 from .const import (
+    CONF_REFRESH_TOKEN,
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
@@ -55,13 +56,22 @@ class SternInsiderConnectedCoordinator(DataUpdateCoordinator[dict[str, Machine]]
     def api(self) -> SternInsiderConnectedAPI:
         """Get the API client, creating it if necessary."""
         if self._api is None:
-            session = async_get_clientsession(self.hass)
             self._api = SternInsiderConnectedAPI(
-                username=self.entry.data[CONF_USERNAME],
-                password=self.entry.data[CONF_PASSWORD],
-                session=session,
+                refresh_token=self.entry.data.get(CONF_REFRESH_TOKEN, ""),
+                session=async_create_clientsession(
+                    self.hass, cookie_jar=aiohttp.DummyCookieJar()
+                ),
+                on_refresh_token=self._store_refresh_token,
             )
         return self._api
+
+    @callback
+    def _store_refresh_token(self, refresh_token: str) -> None:
+        """Save a replacement refresh token so it survives a restart."""
+        self.hass.config_entries.async_update_entry(
+            self.entry,
+            data={**self.entry.data, CONF_REFRESH_TOKEN: refresh_token},
+        )
 
     async def _async_update_data(self) -> dict[str, Machine]:
         """Fetch data from the Stern API."""

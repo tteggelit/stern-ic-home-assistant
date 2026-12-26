@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import binascii
 import json
 import logging
-import re
 import time
+from collections.abc import Callable
 from typing import Any
-from urllib.parse import urljoin, urlparse
 
 import aiohttp
 
 from .const import (
     API_HIGH_SCORES_URL,
-    API_LOGIN_URL,
     API_MACHINES_URL,
     API_TEAMS_URL,
+    DEFAULT_TOKEN_LIFETIME,
+    OIDC_CLIENT_ID,
+    OIDC_TOKEN_URL,
+    SITE_URL,
     TOKEN_EXPIRY_BUFFER,
 )
 from .models import HighScore, Machine, Team, TeamMember
@@ -23,12 +28,7 @@ from .models import HighScore, Machine, Team, TeamMember
 _LOGGER = logging.getLogger(__name__)
 
 _USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64; rv:142.0) Gecko/20100101 Firefox/142.0"
-_LOGIN_SCRIPT_PATTERN = re.compile(
-    r'<script\b[^>]*\bsrc=["\']([^"\']+\.js(?:\?[^"\']*)?)["\']', re.IGNORECASE
-)
-_LOGIN_ACTION_PATTERN = re.compile(
-    r'createServerReference\)\(\s*"([0-9a-f]{40,64})"[^)]*?"performLogin"\s*\)'
-)
+_REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 
 
 class SternAPIError(Exception):
@@ -43,8 +43,19 @@ class SternConnectionError(SternAPIError):
     """Connection to API failed."""
 
 
-class _StaleLoginActionError(Exception):
-    """The cached Stern login server action is no longer valid."""
+def _jwt_subject(token: str) -> str | None:
+    """Return the subject of a JWT, or None if it cannot be read.
+
+    The signature is not checked: the token comes straight from Stern over TLS
+    and the subject is only used to tell accounts apart.
+    """
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (IndexError, ValueError, binascii.Error):
+        return None
+    subject = claims.get("sub") if isinstance(claims, dict) else None
+    return str(subject) if subject else None
 
 
 class SternInsiderConnectedAPI:
@@ -52,19 +63,33 @@ class SternInsiderConnectedAPI:
 
     def __init__(
         self,
-        username: str,
-        password: str,
+        refresh_token: str,
         session: aiohttp.ClientSession | None = None,
+        on_refresh_token: Callable[[str], None] | None = None,
     ) -> None:
-        """Initialise the API client."""
-        self._username = username
-        self._password = password
+        """Initialise the API client.
+
+        Stern replaces the refresh token every time it is used, so callers must
+        store each new one passed to on_refresh_token.
+        """
+        self._refresh_token = refresh_token
+        self._on_refresh_token = on_refresh_token
         self._session = session
         self._owns_session = session is None
         self._access_token: str | None = None
-        self._cookies: list[str] = []
         self._token_expiry: float = 0
-        self._login_action: str | None = None
+        self._account_id: str | None = None
+        self._auth_lock = asyncio.Lock()
+
+    @property
+    def refresh_token(self) -> str:
+        """Return the current refresh token."""
+        return self._refresh_token
+
+    @property
+    def account_id(self) -> str | None:
+        """Return the Stern account ID, once authenticated."""
+        return self._account_id
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         """Ensure we have a valid session."""
@@ -84,165 +109,66 @@ class SternInsiderConnectedAPI:
             return False
         return time.time() < (self._token_expiry - TOKEN_EXPIRY_BUFFER)
 
-    async def authenticate(self) -> bool:
-        """Authenticate with the Stern API via website login."""
+    async def authenticate(self) -> None:
+        """Exchange the refresh token for a new access token."""
+        if not self._refresh_token:
+            raise SternAuthenticationError("No Stern refresh token is stored")
+
+        session = await self._ensure_session()
         try:
-            # Use a fresh session for auth to avoid cookie/redirect issues
-            # with Home Assistant's shared session.
-            async with aiohttp.ClientSession() as auth_session:
-                login_action = await self._get_login_action(auth_session)
-                try:
-                    return await self._do_authenticate(auth_session, login_action)
-                except _StaleLoginActionError:
-                    _LOGGER.info("Stern login action changed; rediscovering it")
-                    login_action = await self._get_login_action(auth_session, force_refresh=True)
-                    try:
-                        return await self._do_authenticate(auth_session, login_action)
-                    except _StaleLoginActionError as err:
-                        raise SternConnectionError(
-                            "Stern login returned an unexpected response"
-                        ) from err
-        except aiohttp.ClientError as err:
-            raise SternConnectionError(f"Failed to connect to Stern API: {err}") from err
+            async with session.post(
+                OIDC_TOKEN_URL,
+                headers={"Accept": "application/json", "User-Agent": _USER_AGENT},
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": self._refresh_token,
+                    "client_id": OIDC_CLIENT_ID,
+                },
+                allow_redirects=False,
+                timeout=_REQUEST_TIMEOUT,
+            ) as response:
+                status = response.status
+                body = await response.text()
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise SternConnectionError(
+                f"Failed to connect to Stern sign-in: {type(err).__name__}: {err}"
+            ) from err
 
-    async def _get_login_action(
-        self,
-        session: aiohttp.ClientSession,
-        *,
-        force_refresh: bool = False,
-    ) -> str:
-        """Return the current Stern login server action."""
-        if self._login_action is not None and not force_refresh:
-            return self._login_action
+        try:
+            result = json.loads(body)
+        except ValueError:
+            result = None
+        if not isinstance(result, dict):
+            result = {}
 
-        self._login_action = await self._discover_login_action(session)
-        return self._login_action
+        if status != 200:
+            error = result.get("error")
+            if error == "invalid_grant":
+                raise SternAuthenticationError("Stern rejected the refresh token")
+            raise SternConnectionError(f"Stern sign-in failed - status {status}, error {error}")
 
-    async def _discover_login_action(self, session: aiohttp.ClientSession) -> str:
-        """Discover the current login action from Stern's Next.js bundles."""
-        async with session.get(
-            API_LOGIN_URL,
-            headers={"Accept": "text/html", "User-Agent": _USER_AGENT},
-        ) as response:
-            if response.status != 200:
-                raise SternConnectionError(
-                    f"Failed to load Stern login page - status {response.status}"
-                )
-            login_page = await response.text()
+        # Store the replacement first: the previous token no longer works.
+        new_refresh_token = result.get("refresh_token")
+        if new_refresh_token and new_refresh_token != self._refresh_token:
+            self._refresh_token = new_refresh_token
+            if self._on_refresh_token is not None:
+                self._on_refresh_token(new_refresh_token)
 
-        login_origin = urlparse(API_LOGIN_URL)
-        script_urls: list[str] = []
-        for script_path in _LOGIN_SCRIPT_PATTERN.findall(login_page):
-            script_url = urljoin(API_LOGIN_URL, script_path)
-            parsed_url = urlparse(script_url)
-            if (
-                parsed_url.scheme == login_origin.scheme
-                and parsed_url.netloc == login_origin.netloc
-                and parsed_url.path.startswith("/_next/static/chunks/")
-                and parsed_url.path.endswith(".js")
-                and script_url not in script_urls
-            ):
-                script_urls.append(script_url)
+        access_token = result.get("access_token")
+        if not access_token:
+            raise SternConnectionError("Stern sign-in did not return an access token")
 
-        for script_url in script_urls:
-            try:
-                async with session.get(script_url) as response:
-                    if response.status != 200:
-                        continue
-                    script = await response.text()
-            except aiohttp.ClientError:
-                continue
-
-            if match := _LOGIN_ACTION_PATTERN.search(script):
-                _LOGGER.debug("Discovered current Stern login action")
-                return match.group(1)
-
-        raise SternConnectionError("Could not discover Stern login action")
-
-    async def _do_authenticate(self, session: aiohttp.ClientSession, login_action: str) -> bool:
-        """Perform the actual authentication request."""
-        # Headers required for Next.js server action
-        headers = {
-            "User-Agent": _USER_AGENT,
-            "Accept": "text/x-component",
-            "Accept-Language": "en-US,en;q=0.5",
-            "Referer": "https://insider.sternpinball.com/login",
-            "Next-Action": login_action,
-            "Content-Type": "text/plain;charset=UTF-8",
-            "Origin": "https://insider.sternpinball.com",
-        }
-
-        # Login data sent as JSON array (not object)
-        login_data = json.dumps([self._username, self._password])
-
-        async with session.post(
-            API_LOGIN_URL,
-            headers=headers,
-            data=login_data,
-            allow_redirects=False,
-        ) as response:
-            cookies = response.headers.getall("Set-Cookie", [])
-            token = self._extract_access_token(cookies)
-            auth_result = self._parse_auth_result(await response.text())
-
-            _LOGGER.debug(
-                "Auth response: status=%s, authenticated=%s, has_token=%s, cookies_count=%d",
-                response.status,
-                auth_result.get("authenticated") if auth_result else None,
-                token is not None,
-                len(cookies),
-            )
-
-            if response.status == 401:
-                raise SternAuthenticationError("Invalid username or password")
-            if response.status == 403:
-                raise SternAuthenticationError("Account access denied")
-            if response.status != 200:
-                raise SternConnectionError(f"Stern login failed - status {response.status}")
-            if auth_result is None:
-                raise _StaleLoginActionError
-            if not auth_result.get("authenticated", False):
-                message = auth_result.get("message", "Invalid username or password")
-                raise SternAuthenticationError(str(message))
-            if token is None:
-                raise SternConnectionError(
-                    "Stern login succeeded without returning an access token"
-                )
-
-            self._access_token = token
-            self._cookies = cookies
-            self._token_expiry = time.time() + 1800
-            _LOGGER.info("Successfully authenticated with Stern API")
-            return True
-
-    @staticmethod
-    def _extract_access_token(cookies: list[str]) -> str | None:
-        """Extract the access token from response cookies."""
-        for cookie in cookies:
-            if match := re.search(r"spb-insider-token=([^;]+)", cookie):
-                return match.group(1)
-        return None
-
-    @staticmethod
-    def _parse_auth_result(response_text: str) -> dict[str, Any] | None:
-        """Extract the authentication result from a Next.js response."""
-        decoder = json.JSONDecoder()
-        for line in response_text.splitlines():
-            object_start = line.find("{")
-            if object_start == -1:
-                continue
-            try:
-                result, _ = decoder.raw_decode(line[object_start:])
-            except json.JSONDecodeError:
-                continue
-            if isinstance(result, dict) and "authenticated" in result:
-                return result
-        return None
+        self._access_token = access_token
+        self._token_expiry = time.time() + (result.get("expires_in") or DEFAULT_TOKEN_LIFETIME)
+        self._account_id = _jwt_subject(access_token) or _jwt_subject(result.get("id_token") or "")
+        _LOGGER.debug("Refreshed Stern access token")
 
     async def _ensure_authenticated(self) -> None:
         """Ensure we have a valid authentication token."""
-        if not self._is_token_valid():
-            await self.authenticate()
+        # Refresh tokens are single use, so never refresh twice at once.
+        async with self._auth_lock:
+            if not self._is_token_valid():
+                await self.authenticate()
 
     def _get_api_headers(self) -> dict[str, str]:
         """Get headers for API requests."""
@@ -250,9 +176,9 @@ class SternInsiderConnectedAPI:
             "User-Agent": _USER_AGENT,
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "en-US,en;q=0.5",
-            "Referer": "https://insider.sternpinball.com/",
+            "Referer": f"{SITE_URL}/",
             "Content-Type": "application/json",
-            "Origin": "https://insider.sternpinball.com",
+            "Origin": SITE_URL,
             "Authorization": f"Bearer {self._access_token}",
         }
 
@@ -376,13 +302,3 @@ class SternInsiderConnectedAPI:
             teams.append(team)
 
         return teams
-
-    async def validate_credentials(self) -> bool:
-        """Validate the provided credentials."""
-        try:
-            await self.authenticate()
-            _LOGGER.info("Credentials validated successfully")
-            return True
-        except SternAuthenticationError as err:
-            _LOGGER.warning("Credential validation failed: %s", err)
-            return False

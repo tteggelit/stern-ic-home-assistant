@@ -3,81 +3,103 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
+import aiohttp
 import voluptuous as vol
-
-from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
-from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+    OptionsFlowWithReload,
+)
 from homeassistant.core import callback
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
 from .api import SternAuthenticationError, SternConnectionError, SternInsiderConnectedAPI
 from .const import (
+    CONF_REFRESH_TOKEN,
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
+    SITE_URL,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
-STEP_USER_DATA_SCHEMA = vol.Schema(
+TOKEN_SCHEMA = vol.Schema(
     {
-        vol.Required(CONF_USERNAME): str,
-        vol.Required(CONF_PASSWORD): str,
+        vol.Required(CONF_REFRESH_TOKEN): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.PASSWORD)
+        ),
     }
 )
+
+# Passed as placeholders because translations may not contain URLs or code.
+TOKEN_PLACEHOLDERS = {
+    "login_url": SITE_URL,
+    "snippet": (
+        "copy(JSON.parse(localStorage.getItem(Object.keys(localStorage)"
+        ".find(k => k.startsWith('user:')))).refresh_token)"
+    ),
+}
 
 
 class SternInsiderConnectedConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Stern Insider Connected."""
 
-    VERSION = 1
+    VERSION = 2
 
-    async def async_step_user(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
+    async def _async_sign_in(
+        self, user_input: dict[str, Any], errors: dict[str, str]
+    ) -> SternInsiderConnectedAPI | None:
+        """Use the pasted token, returning the client or filling in errors."""
+        api = SternInsiderConnectedAPI(
+            refresh_token=user_input[CONF_REFRESH_TOKEN].strip().strip("\"'"),
+            session=async_create_clientsession(self.hass, cookie_jar=aiohttp.DummyCookieJar()),
+        )
+        try:
+            await api.authenticate()
+        except SternAuthenticationError as err:
+            _LOGGER.warning("Stern sign-in failed: %s", err)
+            errors["base"] = "invalid_auth"
+        except SternConnectionError as err:
+            _LOGGER.error("Could not complete Stern sign-in: %s", err)
+            errors["base"] = "cannot_connect"
+        except Exception:
+            _LOGGER.exception("Unexpected exception")
+            errors["base"] = "unknown"
+        else:
+            return api
+        return None
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Handle the initial step."""
         errors: dict[str, str] = {}
 
-        if user_input is not None:
-            # Check if already configured with this username
-            await self.async_set_unique_id(user_input[CONF_USERNAME].lower())
-            self._abort_if_unique_id_configured()
-
-            session = async_get_clientsession(self.hass)
-            api = SternInsiderConnectedAPI(
-                username=user_input[CONF_USERNAME],
-                password=user_input[CONF_PASSWORD],
-                session=session,
+        if user_input is not None and (api := await self._async_sign_in(user_input, errors)):
+            if api.account_id:
+                await self.async_set_unique_id(api.account_id)
+                self._abort_if_unique_id_configured()
+            # Store the replacement token: the pasted one has now been used.
+            return self.async_create_entry(
+                title="Stern Insider Connected",
+                data={CONF_REFRESH_TOKEN: api.refresh_token},
             )
-
-            try:
-                if await api.validate_credentials():
-                    return self.async_create_entry(
-                        title=user_input[CONF_USERNAME],
-                        data=user_input,
-                    )
-                errors["base"] = "invalid_auth"
-            except SternAuthenticationError:
-                errors["base"] = "invalid_auth"
-            except SternConnectionError:
-                errors["base"] = "cannot_connect"
-            except Exception:
-                _LOGGER.exception("Unexpected exception")
-                errors["base"] = "unknown"
 
         return self.async_show_form(
             step_id="user",
-            data_schema=STEP_USER_DATA_SCHEMA,
+            data_schema=TOKEN_SCHEMA,
             errors=errors,
+            description_placeholders=TOKEN_PLACEHOLDERS,
         )
 
-    async def async_step_reauth(
-        self, _entry_data: dict[str, Any]
-    ) -> ConfigFlowResult:
+    async def async_step_reauth(self, _entry_data: Mapping[str, Any]) -> ConfigFlowResult:
         """Handle reauthentication."""
         return await self.async_step_reauth_confirm()
 
@@ -87,74 +109,43 @@ class SternInsiderConnectedConfigFlow(ConfigFlow, domain=DOMAIN):
         """Handle reauthentication confirmation."""
         errors: dict[str, str] = {}
 
-        reauth_entry = self._get_reauth_entry()
-
-        if user_input is not None:
-            _LOGGER.debug("Reauth attempt for user: %s", reauth_entry.data[CONF_USERNAME])
-            session = async_get_clientsession(self.hass)
-            api = SternInsiderConnectedAPI(
-                username=reauth_entry.data[CONF_USERNAME],
-                password=user_input[CONF_PASSWORD],
-                session=session,
+        if user_input is not None and (api := await self._async_sign_in(user_input, errors)):
+            entry = self._get_reauth_entry()
+            if api.account_id:
+                existing = await self.async_set_unique_id(api.account_id)
+                if entry.unique_id is not None:
+                    self._abort_if_unique_id_mismatch(reason="wrong_account")
+                elif existing is not None:
+                    return self.async_abort(reason="already_configured")
+            return self.async_update_reload_and_abort(
+                entry,
+                unique_id=api.account_id or entry.unique_id,
+                data={CONF_REFRESH_TOKEN: api.refresh_token},
             )
-
-            try:
-                result = await api.validate_credentials()
-                _LOGGER.debug("Reauth validate_credentials returned: %s", result)
-                if result:
-                    _LOGGER.info("Reauth successful, updating entry")
-                    return self.async_update_reload_and_abort(
-                        reauth_entry,
-                        data={
-                            **reauth_entry.data,
-                            CONF_PASSWORD: user_input[CONF_PASSWORD],
-                        },
-                    )
-                _LOGGER.warning("Reauth failed - validate_credentials returned False")
-                errors["base"] = "invalid_auth"
-            except SternAuthenticationError as err:
-                _LOGGER.warning("Reauth failed with auth error: %s", err)
-                errors["base"] = "invalid_auth"
-            except SternConnectionError as err:
-                _LOGGER.warning("Reauth failed with connection error: %s", err)
-                errors["base"] = "cannot_connect"
-            except Exception:
-                _LOGGER.exception("Unexpected exception during reauth")
-                errors["base"] = "unknown"
 
         return self.async_show_form(
             step_id="reauth_confirm",
-            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
+            data_schema=TOKEN_SCHEMA,
             errors=errors,
-            description_placeholders={
-                "username": reauth_entry.data[CONF_USERNAME],
-            },
+            description_placeholders=TOKEN_PLACEHOLDERS,
         )
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
+    def async_get_options_flow(_config_entry: ConfigEntry) -> OptionsFlow:
         """Get the options flow for this handler."""
-        return SternInsiderConnectedOptionsFlow(config_entry)
+        return SternInsiderConnectedOptionsFlow()
 
 
-class SternInsiderConnectedOptionsFlow(OptionsFlow):
+class SternInsiderConnectedOptionsFlow(OptionsFlowWithReload):
     """Handle options flow for Stern Insider Connected."""
 
-    def __init__(self, config_entry: ConfigEntry) -> None:
-        """Initialise options flow."""
-        self.config_entry = config_entry
-
-    async def async_step_init(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Manage the options."""
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
 
-        current_interval = self.config_entry.options.get(
-            CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
-        )
+        current_interval = self.config_entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
 
         return self.async_show_form(
             step_id="init",
