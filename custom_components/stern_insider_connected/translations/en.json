@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Stern Insider Connected",
-        "description": "1. [Sign in to Stern Insider Connected]({sign_in_url}). The link opens Stern's own website, so Home Assistant never sees your password.\n2. After you sign in, Stern shows a page that keeps loading. This is expected.\n3. Copy the full address of that page from your browser's address bar and paste it below.",
+        "description": "1. [Sign in on Stern's website]({sign_in_url}).\n2. Wait for the page that keeps loading. This is expected.\n3. Copy that page's full address and paste it below.",
         "data": {
           "redirect_address": "Page address"
         },
@@ -13,7 +13,7 @@
       },
       "reauth_confirm": {
         "title": "Sign in to Stern again",
-        "description": "Stern needs you to sign in again.\n\n1. [Sign in to Stern Insider Connected]({sign_in_url}). The link opens Stern's own website, so Home Assistant never sees your password.\n2. After you sign in, Stern shows a page that keeps loading. This is expected.\n3. Copy the full address of that page from your browser's address bar and paste it below.",
+        "description": "Your Stern sign-in has expired.\n\n1. [Sign in on Stern's website]({sign_in_url}).\n2. Wait for the page that keeps loading. This is expected.\n3. Copy that page's full address and paste it below.",
         "data": {
           "redirect_address": "Page address"
         },
@@ -23,10 +23,10 @@
       }
     },
     "error": {
-      "invalid_auth": "Stern rejected the sign-in. It may have expired, so use the link above to sign in again.",
+      "invalid_auth": "Stern rejected the sign-in. Use the link above to try again.",
       "cannot_connect": "Failed to connect to Stern Insider Connected",
       "unknown": "An unexpected error occurred",
-      "invalid_address": "That address isn't from this sign-in. Use the link above, then copy the whole address of the page that keeps loading."
+      "invalid_address": "This address is not from the sign-in link above. Copy the full address of the page that keeps loading."
     },
     "abort": {
       "already_configured": "This account is already configured",

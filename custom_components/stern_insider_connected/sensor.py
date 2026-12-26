@@ -13,15 +13,16 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import DOMAIN, HIGH_SCORE_COUNT, HIGH_SCORE_NAMES
-from .coordinator import SternInsiderConnectedCoordinator
+from .const import HIGH_SCORE_COUNT, HIGH_SCORE_NAMES
+from .coordinator import SternConfigEntry, SternInsiderConnectedCoordinator
 from .entity import SternMachineEntity, async_add_machine_entities
 from .models import Machine
+
+PARALLEL_UPDATES = 0
 
 MAX_ALERT_ATTRIBUTES = 5
 
@@ -57,7 +58,6 @@ MACHINE_SENSORS = (
     SternSensorDescription(
         key="tech_alerts",
         translation_key="tech_alerts",
-        icon="mdi:wrench-clock",
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda machine: machine.details.active_tech_alerts,
         attributes_fn=_tech_alert_attributes,
@@ -65,7 +65,6 @@ MACHINE_SENSORS = (
     SternSensorDescription(
         key="code_version",
         translation_key="code_version",
-        icon="mdi:chip",
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda machine: machine.details.code_version,
     ),
@@ -73,15 +72,14 @@ MACHINE_SENSORS = (
 
 
 async def async_setup_entry(
-    hass: HomeAssistant,
-    entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    _hass: HomeAssistant,
+    entry: SternConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up Stern Insider Connected sensors from a config entry."""
-    coordinator: SternInsiderConnectedCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     async_add_machine_entities(
         entry,
-        coordinator,
         async_add_entities,
         lambda machine: [
             *(
@@ -115,16 +113,14 @@ class SternMachineSensor(SternMachineEntity, SensorEntity):
     @property
     def native_value(self) -> datetime | int | str | None:
         """Return the state of the sensor."""
-        machine = self._machine
-        return self.entity_description.value_fn(machine) if machine else None
+        return self.entity_description.value_fn(self._machine)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
         """Return additional attributes."""
-        machine = self._machine
-        if machine is None or self.entity_description.attributes_fn is None:
+        if self.entity_description.attributes_fn is None:
             return None
-        return self.entity_description.attributes_fn(machine)
+        return self.entity_description.attributes_fn(self._machine)
 
 
 class SternHighScoreSensor(SternMachineEntity, SensorEntity):
@@ -152,11 +148,7 @@ class SternHighScoreSensor(SternMachineEntity, SensorEntity):
     @property
     def native_value(self) -> int | None:
         """Return the score as the sensor value."""
-        machine = self._machine
-        if not machine or not machine.high_scores:
-            return None
-
-        for score in machine.high_scores:
+        for score in self._machine.high_scores:
             if score.rank == self._rank:
                 return score.score
         return None
@@ -165,9 +157,6 @@ class SternHighScoreSensor(SternMachineEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return additional attributes."""
         machine = self._machine
-        if not machine:
-            return {}
-
         attrs: dict[str, Any] = {
             "rank": self._rank,
             "machine_name": machine.name,
@@ -184,12 +173,14 @@ class SternHighScoreSensor(SternMachineEntity, SensorEntity):
         # Find the specific high score for this rank
         for score in machine.high_scores:
             if score.rank == self._rank:
-                attrs.update({
-                    "player_name": score.player_name,
-                    "player_username": score.player_username,
-                    "player_initials": score.player_initials,
-                    "avatar_url": score.avatar_url,
-                })
+                attrs.update(
+                    {
+                        "player_name": score.player_name,
+                        "player_username": score.player_username,
+                        "player_initials": score.player_initials,
+                        "avatar_url": score.avatar_url,
+                    }
+                )
                 break
 
         return attrs

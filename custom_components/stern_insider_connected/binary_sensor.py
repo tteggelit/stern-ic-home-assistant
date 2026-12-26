@@ -10,14 +10,15 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
     BinarySensorEntityDescription,
 )
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import DOMAIN
-from .coordinator import SternInsiderConnectedCoordinator
+from .coordinator import SternConfigEntry, SternInsiderConnectedCoordinator
 from .entity import SternMachineEntity, async_add_machine_entities
 from .models import Machine
+
+PARALLEL_UPDATES = 0
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -32,6 +33,7 @@ BINARY_SENSORS = (
         key="online",
         translation_key="online",
         device_class=BinarySensorDeviceClass.CONNECTIVITY,
+        entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda machine: machine.online,
     ),
     SternBinarySensorDescription(
@@ -44,15 +46,14 @@ BINARY_SENSORS = (
 
 
 async def async_setup_entry(
-    hass: HomeAssistant,
-    entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    _hass: HomeAssistant,
+    entry: SternConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up Stern Insider Connected binary sensors from a config entry."""
-    coordinator: SternInsiderConnectedCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     async_add_machine_entities(
         entry,
-        coordinator,
         async_add_entities,
         lambda machine: [
             SternBinarySensor(coordinator, machine, description) for description in BINARY_SENSORS
@@ -78,5 +79,4 @@ class SternBinarySensor(SternMachineEntity, BinarySensorEntity):
     @property
     def is_on(self) -> bool | None:
         """Return the state of the binary sensor."""
-        machine = self._machine
-        return self.entity_description.value_fn(machine) if machine else None
+        return self.entity_description.value_fn(self._machine)

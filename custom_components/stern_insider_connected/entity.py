@@ -4,26 +4,25 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-from .coordinator import SternInsiderConnectedCoordinator
+from .coordinator import SternConfigEntry, SternInsiderConnectedCoordinator
 from .models import Machine
 
 
 @callback
 def async_add_machine_entities(
-    entry: ConfigEntry,
-    coordinator: SternInsiderConnectedCoordinator,
-    async_add_entities: AddEntitiesCallback,
+    entry: SternConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
     create_entities: Callable[[Machine], Iterable[Entity]],
 ) -> None:
     """Add entities for every machine, including any registered later."""
+    coordinator = entry.runtime_data
     known_machine_ids: set[str] = set()
 
     @callback
@@ -53,7 +52,6 @@ class SternMachineEntity(CoordinatorEntity[SternInsiderConnectedCoordinator]):
         super().__init__(coordinator)
         self._machine_id = machine.machine_id
         self._attr_unique_id = f"{machine.machine_id}_{key}"
-        # Each machine is a device
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, machine.machine_id)},
             name=machine.name,
@@ -62,8 +60,11 @@ class SternMachineEntity(CoordinatorEntity[SternInsiderConnectedCoordinator]):
         )
 
     @property
-    def _machine(self) -> Machine | None:
-        """Get the current machine data."""
-        if self.coordinator.data:
-            return self.coordinator.data.get(self._machine_id)
-        return None
+    def available(self) -> bool:
+        """Return whether the machine is still registered."""
+        return super().available and self._machine_id in self.coordinator.data
+
+    @property
+    def _machine(self) -> Machine:
+        """Return the current machine data."""
+        return self.coordinator.data[self._machine_id]

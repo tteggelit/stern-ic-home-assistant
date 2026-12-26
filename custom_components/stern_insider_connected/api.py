@@ -4,18 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import binascii
-import hashlib
+from collections.abc import Callable
+from datetime import UTC, datetime
 import json
 import logging
 import secrets
 import time
-from collections.abc import Callable
-from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import aiohttp
+
+from homeassistant.helpers.config_entry_oauth2_flow import LocalOAuth2ImplementationWithPkce
 
 from .const import (
     API_HIGH_SCORES_URL,
@@ -52,28 +52,29 @@ class SternConnectionError(SternAPIError):
 
 
 class SternInvalidAddressError(SternAPIError):
-    """The pasted address does not come from the expected sign-in."""
+    """The pasted address is not from this sign-in."""
 
 
 class SternSignIn:
-    """A sign-in on Stern's website, completed by pasting back an address."""
+    """A sign-in on Stern's website, completed by pasting back the final address."""
 
     def __init__(self) -> None:
-        """Create the secrets that tie the pasted address to this sign-in."""
+        """Initialise the sign-in."""
         self._state = secrets.token_urlsafe(32)
-        self.verifier = secrets.token_urlsafe(64)
+        self.verifier = LocalOAuth2ImplementationWithPkce.generate_code_verifier()
 
     @property
     def url(self) -> str:
         """Return the address of Stern's sign-in page."""
-        digest = hashlib.sha256(self.verifier.encode()).digest()
         query = {
             "client_id": OIDC_CLIENT_ID,
             "redirect_uri": OIDC_REDIRECT_URL,
             "response_type": "code",
             "scope": "openid",
             "state": self._state,
-            "code_challenge": base64.urlsafe_b64encode(digest).decode().rstrip("="),
+            "code_challenge": LocalOAuth2ImplementationWithPkce.compute_code_challenge(
+                self.verifier
+            ),
             "code_challenge_method": "S256",
             "flow": OIDC_LOGIN_FLOW,
         }
@@ -99,21 +100,16 @@ def _parse_datetime(value: Any) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError:
-        _LOGGER.debug("Unrecognised Stern timestamp format")
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def _jwt_subject(token: str) -> str | None:
-    """Return the subject of a JWT, or None if it cannot be read.
-
-    The signature is not checked: the token comes straight from Stern over TLS
-    and the subject is only used to tell accounts apart.
-    """
+    """Return the subject of a JWT, without verifying its signature."""
     try:
         payload = token.split(".")[1]
         claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-    except (IndexError, ValueError, binascii.Error):
+    except (IndexError, ValueError):
         return None
     subject = claims.get("sub") if isinstance(claims, dict) else None
     return str(subject) if subject else None
@@ -130,8 +126,7 @@ class SternInsiderConnectedAPI:
     ) -> None:
         """Initialise the API client.
 
-        Stern replaces the refresh token every time it is used, so callers must
-        store each new one passed to on_refresh_token.
+        Refresh tokens are single use: on_refresh_token receives each replacement.
         """
         self._refresh_token = refresh_token
         self._on_refresh_token = on_refresh_token
@@ -139,18 +134,12 @@ class SternInsiderConnectedAPI:
         self._owns_session = session is None
         self._access_token: str | None = None
         self._token_expiry: float = 0
-        self._account_id: str | None = None
         self._auth_lock = asyncio.Lock()
 
     @property
     def refresh_token(self) -> str:
         """Return the current refresh token."""
         return self._refresh_token
-
-    @property
-    def account_id(self) -> str | None:
-        """Return the Stern account ID, once authenticated."""
-        return self._account_id
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         """Ensure we have a valid session."""
@@ -179,8 +168,8 @@ class SternInsiderConnectedAPI:
             {"grant_type": "refresh_token", "refresh_token": self._refresh_token}
         )
 
-    async def authenticate_with_code(self, code: str, verifier: str) -> None:
-        """Exchange the one-time code from a sign-in for tokens."""
+    async def authenticate_with_code(self, code: str, verifier: str) -> str:
+        """Exchange the one-time code from a sign-in for tokens, returning the account ID."""
         await self._async_get_tokens(
             {
                 "grant_type": "authorization_code",
@@ -189,8 +178,10 @@ class SternInsiderConnectedAPI:
                 "code_verifier": verifier,
             }
         )
-        if not self._refresh_token:
-            raise SternConnectionError("Stern sign-in did not return a refresh token")
+        account_id = _jwt_subject(self._access_token or "")
+        if not self._refresh_token or not account_id:
+            raise SternConnectionError("Stern sign-in returned incomplete tokens")
+        return account_id
 
     async def _async_get_tokens(self, grant: dict[str, str]) -> None:
         """Request tokens from Stern and store them."""
@@ -223,7 +214,7 @@ class SternInsiderConnectedAPI:
                 raise SternAuthenticationError(f"Stern rejected the {grant['grant_type']}")
             raise SternConnectionError(f"Stern sign-in failed - status {status}, error {error}")
 
-        # Store the replacement first: the previous token no longer works.
+        # Store the replacement first, as the previous token no longer works
         new_refresh_token = result.get("refresh_token")
         if new_refresh_token and new_refresh_token != self._refresh_token:
             self._refresh_token = new_refresh_token
@@ -236,12 +227,10 @@ class SternInsiderConnectedAPI:
 
         self._access_token = access_token
         self._token_expiry = time.time() + (result.get("expires_in") or DEFAULT_TOKEN_LIFETIME)
-        self._account_id = _jwt_subject(access_token) or _jwt_subject(result.get("id_token") or "")
-        _LOGGER.debug("Received a Stern access token")
 
     async def _ensure_authenticated(self) -> None:
         """Ensure we have a valid authentication token."""
-        # Refresh tokens are single use, so never refresh twice at once.
+        # Refresh tokens are single use, so never refresh concurrently
         async with self._auth_lock:
             if not self._is_token_valid():
                 await self.authenticate()
@@ -349,7 +338,7 @@ class SternInsiderConnectedAPI:
             initials = user.get("initials") or "???"
 
             score = HighScore(
-                # Stern sends no score ID, so identify it by player and score
+                # The API provides no score ID
                 score_id=f"{username or initials}-{score_value}",
                 rank=idx + 1,
                 score=score_value,
@@ -366,8 +355,7 @@ class SternInsiderConnectedAPI:
         """Get the code version and tech alerts for a specific machine."""
         data = await self._request("GET", f"{API_MACHINE_DETAILS_URL}/{machine_id}")
 
-        # The response also holds addresses, coordinates and network details.
-        # Only pick out what is needed, so that they never reach Home Assistant.
+        # The response includes private location and network details: do not expose it
         return MachineDetails(
             code_version=data.get("code_version") or None,
             active_tech_alerts=data.get("total_active_tech_alerts"),

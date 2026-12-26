@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import logging
 from datetime import timedelta
+import logging
 from typing import Any
 
 import aiohttp
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -31,46 +32,37 @@ from .models import HighScore, Machine
 _LOGGER = logging.getLogger(__name__)
 
 
+type SternConfigEntry = ConfigEntry[SternInsiderConnectedCoordinator]
+
+
 class SternInsiderConnectedCoordinator(DataUpdateCoordinator[dict[str, Machine]]):
     """Coordinator for fetching Stern Insider Connected data."""
 
-    config_entry: ConfigEntry
+    config_entry: SternConfigEntry
 
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+    def __init__(self, hass: HomeAssistant, entry: SternConfigEntry) -> None:
         """Initialise the coordinator."""
-        self.entry = entry
-        self._api: SternInsiderConnectedAPI | None = None
-        self._previous_scores: dict[str, set[str]] = {}  # machine_id -> score IDs
-
-        # Get scan interval from options or use default
         scan_interval = entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
-
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name=DOMAIN,
             update_interval=timedelta(minutes=scan_interval),
         )
-
-    @property
-    def api(self) -> SternInsiderConnectedAPI:
-        """Get the API client, creating it if necessary."""
-        if self._api is None:
-            self._api = SternInsiderConnectedAPI(
-                refresh_token=self.entry.data.get(CONF_REFRESH_TOKEN, ""),
-                session=async_create_clientsession(
-                    self.hass, cookie_jar=aiohttp.DummyCookieJar()
-                ),
-                on_refresh_token=self._store_refresh_token,
-            )
-        return self._api
+        self.api = SternInsiderConnectedAPI(
+            refresh_token=entry.data.get(CONF_REFRESH_TOKEN, ""),
+            session=async_create_clientsession(hass, cookie_jar=aiohttp.DummyCookieJar()),
+            on_refresh_token=self._store_refresh_token,
+        )
+        self._previous_scores: dict[str, set[str]] = {}  # machine_id -> score IDs
 
     @callback
     def _store_refresh_token(self, refresh_token: str) -> None:
-        """Save a replacement refresh token so it survives a restart."""
+        """Save a replacement refresh token."""
         self.hass.config_entries.async_update_entry(
-            self.entry,
-            data={**self.entry.data, CONF_REFRESH_TOKEN: refresh_token},
+            self.config_entry,
+            data={**self.config_entry.data, CONF_REFRESH_TOKEN: refresh_token},
         )
 
     async def _async_update_data(self) -> dict[str, Machine]:
@@ -102,16 +94,14 @@ class SternInsiderConnectedCoordinator(DataUpdateCoordinator[dict[str, Machine]]
             return result
 
         except SternAuthenticationError as err:
-            raise ConfigEntryAuthFailed(
-                "Authentication failed - please re-authenticate"
-            ) from err
+            raise ConfigEntryAuthFailed("Authentication failed - please re-authenticate") from err
         except SternConnectionError as err:
             raise UpdateFailed(f"Failed to connect to Stern API: {err}") from err
         except SternAPIError as err:
             raise UpdateFailed(f"Error fetching data: {err}") from err
 
     async def _async_add_details(self, machine: Machine) -> None:
-        """Add extra details to a machine, leaving them unknown on failure."""
+        """Add details to a machine, leaving them unknown on failure."""
         try:
             machine.details = await self.api.get_machine_details(machine.machine_id)
         except SternAPIError as err:
@@ -141,12 +131,12 @@ class SternInsiderConnectedCoordinator(DataUpdateCoordinator[dict[str, Machine]]
         machine_id = machine.machine_id
         previous = self._previous_scores.get(machine_id)
 
-        # An empty list may be a glitch, so keep comparing with the last scores.
+        # Ignore a temporarily empty list, or every score would look new next time
         if not high_scores and previous:
             return
 
         for score in high_scores:
-            # There is nothing to compare with on the first update
+            # The first update only sets the baseline
             if previous is not None and score.score_id not in previous:
                 _LOGGER.info(
                     "New high score detected: %s scored %d on %s (rank %d)",
@@ -160,9 +150,7 @@ class SternInsiderConnectedCoordinator(DataUpdateCoordinator[dict[str, Machine]]
         # Update stored scores for next comparison
         self._previous_scores[machine_id] = {score.score_id for score in high_scores}
 
-    def _fire_new_score_event(
-        self, machine: Machine, score: HighScore, is_new_entry: bool
-    ) -> None:
+    def _fire_new_score_event(self, machine: Machine, score: HighScore, is_new_entry: bool) -> None:
         """Fire an event for a new high score."""
         event_data: dict[str, Any] = {
             "machine_id": machine.machine_id,

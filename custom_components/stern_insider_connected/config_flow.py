@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Mapping
+import logging
 from typing import Any
 
 import aiohttp
 import voluptuous as vol
+
 from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
@@ -51,42 +52,37 @@ class SternInsiderConnectedConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def _async_sign_in(
         self, user_input: dict[str, Any], errors: dict[str, str]
-    ) -> SternInsiderConnectedAPI | None:
-        """Use the pasted address, returning the client or filling in errors."""
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Return the account ID and entry data, or None after filling in errors."""
         api = SternInsiderConnectedAPI(
             session=async_create_clientsession(self.hass, cookie_jar=aiohttp.DummyCookieJar()),
         )
         try:
             code = self._sign_in.get_code(user_input[CONF_REDIRECT_ADDRESS])
-            await api.authenticate_with_code(code, self._sign_in.verifier)
-        except SternInvalidAddressError as err:
-            _LOGGER.warning("Stern sign-in failed: %s", err)
-            errors["base"] = "invalid_address"
-        except SternAuthenticationError as err:
-            _LOGGER.warning("Stern sign-in failed: %s", err)
+            account_id = await api.authenticate_with_code(code, self._sign_in.verifier)
+        except SternInvalidAddressError:
+            errors[CONF_REDIRECT_ADDRESS] = "invalid_address"
+        except SternAuthenticationError:
             errors["base"] = "invalid_auth"
         except SternConnectionError as err:
-            _LOGGER.error("Could not complete Stern sign-in: %s", err)
+            _LOGGER.debug("Could not complete sign-in: %s", err)
             errors["base"] = "cannot_connect"
         except Exception:
             _LOGGER.exception("Unexpected exception")
             errors["base"] = "unknown"
         else:
-            return api
+            return account_id, {CONF_REFRESH_TOKEN: api.refresh_token}
         return None
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Handle the initial step."""
         errors: dict[str, str] = {}
 
-        if user_input is not None and (api := await self._async_sign_in(user_input, errors)):
-            if api.account_id:
-                await self.async_set_unique_id(api.account_id)
-                self._abort_if_unique_id_configured()
-            return self.async_create_entry(
-                title="Stern Insider Connected",
-                data={CONF_REFRESH_TOKEN: api.refresh_token},
-            )
+        if user_input is not None and (result := await self._async_sign_in(user_input, errors)):
+            account_id, data = result
+            await self.async_set_unique_id(account_id)
+            self._abort_if_unique_id_configured()
+            return self.async_create_entry(title="Stern Insider Connected", data=data)
 
         return self.async_show_form(
             step_id="user",
@@ -105,19 +101,15 @@ class SternInsiderConnectedConfigFlow(ConfigFlow, domain=DOMAIN):
         """Handle reauthentication confirmation."""
         errors: dict[str, str] = {}
 
-        if user_input is not None and (api := await self._async_sign_in(user_input, errors)):
+        if user_input is not None and (result := await self._async_sign_in(user_input, errors)):
+            account_id, data = result
             entry = self._get_reauth_entry()
-            if api.account_id:
-                existing = await self.async_set_unique_id(api.account_id)
-                if entry.unique_id is not None:
-                    self._abort_if_unique_id_mismatch(reason="wrong_account")
-                elif existing is not None:
-                    return self.async_abort(reason="already_configured")
-            return self.async_update_reload_and_abort(
-                entry,
-                unique_id=api.account_id or entry.unique_id,
-                data={CONF_REFRESH_TOKEN: api.refresh_token},
-            )
+            await self.async_set_unique_id(account_id)
+            if entry.unique_id is None:  # Migrated from username and password
+                self._abort_if_unique_id_configured()
+            else:
+                self._abort_if_unique_id_mismatch(reason="wrong_account")
+            return self.async_update_reload_and_abort(entry, unique_id=account_id, data=data)
 
         return self.async_show_form(
             step_id="reauth_confirm",

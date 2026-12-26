@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 from datetime import UTC, datetime
 from hashlib import sha256
+import json
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlsplit
 
@@ -87,7 +87,6 @@ async def test_authenticate_stores_replacement_token(
     assert session.post.call_args.kwargs["allow_redirects"] is False
     assert api.refresh_token == "refresh-1"
     assert stored == ["refresh-1"]
-    assert api.account_id == "account-1"
     assert api._is_token_valid()
 
 
@@ -118,7 +117,7 @@ async def test_authenticate_with_code(session: MagicMock) -> None:
     api = SternInsiderConnectedAPI(session=session)
     session.post.return_value = _response(body=_tokens())
 
-    await api.authenticate_with_code("the-code", "the-verifier")
+    assert await api.authenticate_with_code("the-code", "the-verifier") == "account-1"
 
     assert session.post.call_args.kwargs["data"] == {
         "grant_type": "authorization_code",
@@ -128,13 +127,19 @@ async def test_authenticate_with_code(session: MagicMock) -> None:
         "client_id": OIDC_CLIENT_ID,
     }
     assert api.refresh_token == "refresh-1"
-    assert api.account_id == "account-1"
 
 
-async def test_authenticate_with_code_needs_refresh_token(session: MagicMock) -> None:
-    """Test a sign-in that could not be renewed is rejected."""
-    session.post.return_value = _response(body={"access_token": _jwt("account-1")})
-    with pytest.raises(SternConnectionError, match="refresh token"):
+@pytest.mark.parametrize(
+    "tokens",
+    [{"access_token": _jwt("account-1")}, {"access_token": "opaque", "refresh_token": "refresh-1"}],
+    ids=["no refresh token", "no account ID"],
+)
+async def test_authenticate_with_code_incomplete(
+    session: MagicMock, tokens: dict[str, str]
+) -> None:
+    """Test a sign-in needs a refresh token and an account ID."""
+    session.post.return_value = _response(body=tokens)
+    with pytest.raises(SternConnectionError, match="incomplete"):
         await SternInsiderConnectedAPI(session=session).authenticate_with_code("code", "verifier")
 
 
