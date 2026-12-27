@@ -94,7 +94,7 @@ class SternInsiderConnectedCoordinator(DataUpdateCoordinator[dict[str, Machine]]
             return result
 
         except SternAuthenticationError as err:
-            raise ConfigEntryAuthFailed("Authentication failed - please re-authenticate") from err
+            raise ConfigEntryAuthFailed(str(err)) from err
         except SternConnectionError as err:
             raise UpdateFailed(f"Failed to connect to Stern API: {err}") from err
         except SternAPIError as err:

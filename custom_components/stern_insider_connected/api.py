@@ -211,7 +211,10 @@ class SternInsiderConnectedAPI:
         if status != 200:
             error = result.get("error")
             if error == "invalid_grant":
-                raise SternAuthenticationError(f"Stern rejected the {grant['grant_type']}")
+                raise SternAuthenticationError(
+                    f"Stern rejected the {grant['grant_type']}: "
+                    f"{result.get('error_description')} ({result.get('errorCode')})"
+                )
             raise SternConnectionError(f"Stern sign-in failed - status {status}, error {error}")
 
         # Store the replacement first, as the previous token no longer works
@@ -271,7 +274,9 @@ class SternInsiderConnectedAPI:
                         method, url, headers=headers, **kwargs
                     ) as retry_response:
                         if retry_response.status in (401, 403):
-                            raise SternAuthenticationError("Authentication failed after retry")
+                            raise SternAuthenticationError(
+                                f"Stern refused a new access token - status {retry_response.status}"
+                            )
                         retry_response.raise_for_status()
                         return await retry_response.json()
 
