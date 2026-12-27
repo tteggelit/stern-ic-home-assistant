@@ -30,6 +30,8 @@ A Home Assistant custom integration for displaying Stern Insider Connected pinba
 4. Follow the link to sign in on Stern's website, then paste the address of the page you land on into the form. That page keeps loading, which is expected
 5. Your pinball machines will appear as devices with high score sensors
 
+Stern may require you to sign in again about every four weeks. Home Assistant will prompt you when this happens.
+
 ### Options
 
 After setup, click **Configure** on the integration to adjust the polling interval.
