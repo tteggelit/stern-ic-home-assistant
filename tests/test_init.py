@@ -211,6 +211,22 @@ async def test_polling_saves_token_without_reloading(
     assert entry.runtime_data is coordinator
 
 
+async def test_rejected_token_logs_reason_and_reauthenticates(
+    hass: HomeAssistant, authenticate: AsyncMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test a token rejected while polling logs why and asks for a new sign-in."""
+    entry = _entry(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+
+    authenticate.side_effect = SternAuthenticationError("the reason")
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    assert "the reason" in caplog.text
+    [flow] = hass.config_entries.flow.async_progress()
+    assert flow["context"]["source"] == SOURCE_REAUTH
+
+
 @pytest.mark.usefixtures("authenticate")
 async def test_version_1_migrates_and_reauthenticates(
     hass: HomeAssistant,
